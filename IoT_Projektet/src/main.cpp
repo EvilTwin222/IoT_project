@@ -1,147 +1,199 @@
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <PubSubClient.h>   // MQTT
 
+#include "secrets.h"   // WiFi, API key, MQTT server (not uploaded to GitHub)
 
-//Put your WiFi Credentials here
-const char* ssid = "RASPBERRYNET";
-const char* password = "VerySecret";
+// Location (Viborg area)
+const char* STED = "viborg";   // name used in the database
+const char* LAT = "56.4532";
+const char* LON = "9.4020";
 
-//URL Endpoint for the API
-String URL = "https://api.openweathermap.org/data/2.5/forecast?";
-String ApiKey = "b5b5340c9a729437469c8d66b418b8b3";
+// Number of forecast points (1 point = 3 hours, 8 = next 24 hours)
+const int ANTAL = 8;
 
-// Replace with your location Credentials
-String lat = "56.4532";
-String lon = "9.4020";
+// How often to fetch new data: 10 minutes
+const unsigned long OPDATER_MS = 10UL * 60UL * 1000UL;
 
-void setup() {
-  Serial.begin(115200);
+// Max time to wait for WiFi before restarting: 20 seconds
+const unsigned long WIFI_TIMEOUT_MS = 20000;
 
+// MQTT: send data to the PC (Mosquitto -> Telegraf -> InfluxDB -> Grafana)
+WiFiClient mqttNet;
+PubSubClient mqtt(mqttNet);
 
-  // We start by connecting to a WiFi network
-  WiFi.begin(ssid, password);
+struct Vejrdata {
+  long dt;          // forecast time (unix seconds)
+  String time;
+  float clouds;
+  float temp;
+  float humidity;
+  float wind_speed;
+  float wind_retning;
+};
 
+Vejrdata vejrdata[ANTAL];
+
+bool forbindWiFi() {
+  if (WiFi.status() == WL_CONNECTED) return true;
+
+  Serial.print("Connecting to WiFi: ");
+  Serial.println(WIFI_SSID);
+  WiFi.mode(WIFI_STA);
+#ifdef WIFI_EAP_USERNAME
+  // WPA2-Enterprise (e.g. DANIA school WiFi): username + password
+  WiFi.begin(WIFI_SSID, WPA2_AUTH_PEAP, WIFI_EAP_USERNAME, WIFI_EAP_USERNAME, WIFI_PASSWORD);
+#else
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+#endif
+
+  unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED) {
+    if (millis() - start > WIFI_TIMEOUT_MS) {
+      Serial.println("\nWiFi failed! Check name/password in secrets.h");
+      return false;
+    }
     delay(500);
     Serial.print(".");
   }
 
-  Serial.println("");
-  Serial.println("WiFi connected.");
-  Serial.println("IP address: ");
+  Serial.println("\nWiFi connected.");
+  Serial.print("IP address: ");
   Serial.println(WiFi.localIP());
+  return true;
+}
+
+bool forbindMQTT() {
+  if (mqtt.connected()) return true;
+  Serial.print("Connecting to MQTT ");
+  Serial.print(MQTT_SERVER);
+  Serial.print(" ... ");
+  String id = "esp32-vejr-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+  if (mqtt.connect(id.c_str())) {
+    Serial.println("OK");
+    return true;
+  }
+  Serial.print("failed, state=");
+  Serial.println(mqtt.state());
+  return false;
+}
+
+// Send one forecast point as JSON to topic "vejr/<sted>"
+bool sendMQTT(const Vejrdata& v) {
+  if (!forbindMQTT()) return false;
+  JsonDocument msg;
+  msg["sted"]         = STED;
+  msg["dt"]           = v.dt;
+  msg["temp"]         = v.temp;
+  msg["humidity"]     = v.humidity;
+  msg["clouds"]       = v.clouds;
+  msg["wind"]         = v.wind_speed;
+  msg["wind_retning"] = v.wind_retning;
+  char buf[256];
+  serializeJson(msg, buf);
+  String topic = String("vejr/") + STED;
+  return mqtt.publish(topic.c_str(), buf);
+}
+
+bool hentVejr() {
+  // cnt=ANTAL asks the API for only the points we need -> much smaller answer
+  String url = String("https://api.openweathermap.org/data/2.5/forecast?lat=") + LAT +
+               "&lon=" + LON + "&units=metric&cnt=" + ANTAL + "&appid=" + OWM_API_KEY;
+
+  WiFiClientSecure client;
+  client.setInsecure();  // No certificate check (simple school setup)
+
+  HTTPClient http;
+  if (!http.begin(client, url)) {
+    Serial.println("Error: could not start HTTP connection");
+    return false;
+  }
+
+  int httpCode = http.GET();
+  if (httpCode != HTTP_CODE_OK) {
+    Serial.print("HTTP error: ");
+    Serial.println(httpCode);
+    if (httpCode == 401) Serial.println("-> Wrong API key");
+    http.end();
+    return false;
+  }
+
+  // Only keep the fields we use -> saves memory
+  JsonDocument filter;
+  JsonObject f = filter["list"].add<JsonObject>();
+  f["dt"] = true;
+  f["dt_txt"] = true;
+  f["clouds"]["all"] = true;
+  f["main"]["temp"] = true;
+  f["main"]["humidity"] = true;
+  f["wind"]["speed"] = true;
+  f["wind"]["deg"] = true;
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, http.getString(),
+                                             DeserializationOption::Filter(filter));
+  http.end();
+
+  if (err) {
+    Serial.print("JSON error: ");
+    Serial.println(err.c_str());
+    return false;
+  }
+
+  JsonArray list = doc["list"];
+  if (list.size() == 0) {
+    Serial.println("Error: no forecast data in answer");
+    return false;
+  }
+
+  for (int i = 0; i < ANTAL && i < (int)list.size(); i++) {
+    JsonObject p = list[i];
+    vejrdata[i].dt           = p["dt"].as<long>();
+    vejrdata[i].time         = p["dt_txt"].as<String>();
+    vejrdata[i].clouds       = p["clouds"]["all"].as<float>();
+    vejrdata[i].temp         = p["main"]["temp"].as<float>();
+    vejrdata[i].humidity     = p["main"]["humidity"].as<float>();
+    vejrdata[i].wind_speed   = p["wind"]["speed"].as<float>();
+    vejrdata[i].wind_retning = p["wind"]["deg"].as<float>();
+
+    Serial.println();
+    Serial.print("Tal: ");          Serial.println(i);
+    Serial.print("Tid: ");          Serial.println(vejrdata[i].time);
+    Serial.print("Clouds: ");       Serial.print(vejrdata[i].clouds);       Serial.println(" %");
+    Serial.print("Temp: ");         Serial.print(vejrdata[i].temp);         Serial.println(" C");
+    Serial.print("Humidity: ");     Serial.print(vejrdata[i].humidity);     Serial.println(" %");
+    Serial.print("Wind: ");         Serial.print(vejrdata[i].wind_speed);   Serial.println(" m/s");
+    Serial.print("Wind retning: "); Serial.print(vejrdata[i].wind_retning); Serial.println(" grader");
+    Serial.println(sendMQTT(vejrdata[i]) ? "-> Sent to MQTT: vejr/" + String(STED) + " OK"
+                                         : String("-> MQTT send FAILED"));
+  }
+  return true;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  mqtt.setServer(MQTT_SERVER, MQTT_PORT);
+
+  if (!forbindWiFi()) {
+    Serial.println("Restarting in 5 seconds...");
+    delay(5000);
+    ESP.restart();
+  }
 }
 
 void loop() {
-  // wait for WiFi connection
-  if (WiFi.status() == WL_CONNECTED) {
-
-    HTTPClient http;
-
-    //Set HTTP Request Final URL with Location and API key information
-    http.begin(URL + "lat=" + lat + "&lon=" + lon + "&units=metric&appid=" + ApiKey);
-
-    // start connection and send HTTP Request
-    int httpCode = http.GET();
-
-    // httpCode will be negative on error
-    if (httpCode > 0) {
-
-      //Read Data as a JSON string
-      String JSON_Data = http.getString();
-      //Serial.println(JSON_Data);
-
-      //Retrieve some information about the weather from the JSON format
-      DynamicJsonDocument doc(2048);
-      deserializeJson(doc, JSON_Data);
-      JsonObject obj = doc.as<JsonObject>();
-
-      struct vejrdata{
-        String time;
-        float clouds;
-        float temp;
-        float wind_speed;
-        float wind_retning;
-        float humidity;
-
-      };
-
-      vejrdata vejrdati[8];
-
-      for (int i = 0; i < 8; i++) {
-        vejrdati[i].time = obj["list"][i]["dt_txt"].as<String>();
-        vejrdati[i].clouds = obj["list"][i]["clouds"]["all"].as<float>();
-        vejrdati[i].temp = obj["list"][i]["main"]["temp"].as<float>();
-        vejrdati[i].humidity = obj["list"][i]["main"]["humidity"].as<float>();
-        vejrdati[i].wind_speed = obj["list"][i]["wind"]["speed"].as<float>();
-        vejrdati[i].wind_retning = obj["list"][i]["wind"]["deg"].as<float>();
-
-        Serial.print("\n ");
-        Serial.print("Tal: ");
-        Serial.print(i);
-        Serial.print("\n ");
-        Serial.print("Tid: ");
-        Serial.print(vejrdati[i].time);
-        Serial.print("\n ");
-        Serial.print("Clouds: ");
-        Serial.print(vejrdati[i].clouds);
-        Serial.print("\n ");
-        Serial.print("Temp: ");
-        Serial.print(vejrdati[i].temp);
-        Serial.print("\n ");
-        Serial.print("Humidity: ");
-        Serial.print(vejrdati[i].humidity);
-        Serial.print("\n ");
-        Serial.print("Wind: ");
-        Serial.print(vejrdati[i].wind_speed);
-        Serial.print("\n ");
-        Serial.print("Wind retning: ");
-        Serial.print(vejrdati[i].wind_retning);
-        Serial.println("\n ");
-        delay(3000);
-      }
-
-
-      //Display the Current Weather Info
-      //const char* description = obj["weather"][0]["description"].as<const char*>();
-
-      // const float clouds = obj["clouds"]["all"].as<float>();
-      // const float temp = obj["main"]["temp"].as<float>();
-      // const float humidity = obj["main"]["humidity"].as<float>();
-      // const float wind_speed = obj["wind"]["speed"].as<float>();
-      // const float wind_retning = obj["wind"]["deg"].as<float>();
-
-      //Serial.print("\n ");
-      //Serial.print("Clouds: ");
-      //Serial.print(clouds);
-      //Serial.print(" %");
-      //Serial.print("\n ");
-      //Serial.print("Temp: ");
-      //Serial.print(temp);
-      //Serial.print(" C ");
-      //Serial.print("\n ");
-      //Serial.print("Luftfugtighed: ");
-      //Serial.print(humidity);
-      //Serial.print(" %");
-      //Serial.print("\n ");
-      //Serial.print("Vind: ");
-      //Serial.print(wind_speed);
-      //Serial.println(" m/s");
-      //Serial.print("\n ");
-      //Serial.print("Vindretning: ");
-      //Serial.print(wind_retning);
-      //Serial.print(" Grader");
-
-
-    } else {
-      Serial.println("Error!");
-    }
-
-    http.end();
-
+  if (forbindWiFi()) {
+    hentVejr();
   }
 
-  //Wait for 30 seconds
-  delay(3000);
+  Serial.println("\nWaiting 10 minutes before next update...");
+  // Wait, but keep the MQTT connection alive
+  unsigned long start = millis();
+  while (millis() - start < OPDATER_MS) {
+    mqtt.loop();
+    delay(100);
+  }
 }
